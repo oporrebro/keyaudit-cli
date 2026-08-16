@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "paths": [
+    "~/.bashrc",
+    "~/.bash_profile",
+    "~/.profile",
+    "~/.zshrc"
+  ],
+  "allowlist": [
+    "NPM_TOKEN_FILE",
+    "DOCKER_PASSWORD_CMD"
+  ],
+  "strict": false
+}
