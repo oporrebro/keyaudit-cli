@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# keyaudit - report exported, secret-like variables in shell profiles.
+set -euo pipefail
+
+KA_VERSION="0.3.0"
+KA_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=../lib/scan.sh
+. "$KA_ROOT/lib/scan.sh"
+
+KA_CONFIG="$KA_ROOT/config/keyaudit.json"
+KA_STRICT=0
+KA_PATHS=()
+KA_ALLOWLIST=()
+
+usage() {
+  cat <<'USAGE'
+keyaudit - report exported, secret-like variables in shell profiles
+
+Usage: keyaudit [options]
+
+  --config FILE   read paths, allowlist and strict mode from FILE
+  --path FILE     scan FILE (repeatable); replaces configured paths
+  --json          emit a single JSON object instead of text lines
+  --strict        exit 1 when findings exist (default is 3)
+  --version       print the version and exit
+  -h, --help      show this message
+
+Exit codes: 0 clean, 1 findings with --strict, 2 usage error, 3 findings.
+USAGE
+}
+
+ka_expand() {
+  local path="$1"
+  printf '%s' "${path/#\~/$HOME}"
+}
+
+ka_load_config() {
+  local file="$1"
+  [[ -r $file ]] || return 0
+  local kind value
+  while IFS=$'\t' read -r kind value; do
+    case "$kind" in
+      path) KA_PATHS+=("$(ka_expand "$value")") ;;
+      allow) KA_ALLOWLIST+=("$value") ;;
+      strict)
+        if [[ $value == 1 ]]; then
+          KA_STRICT=1
+        fi
+        ;;
+    esac
+  done < <(python3 - "$file" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    data = json.load(handle)
+for item in data.get("paths", []):
+    print("path\t" + item)
+for item in data.get("allowlist", []):
+    print("allow\t" + item)
+print("strict\t" + ("1" if data.get("strict") else "0"))
+PY
+)
+}
+
+ka_emit_json() {
+  local sep=""
+  local record path line name shape
+  printf '{"version":"%s","findings":[' "$KA_VERSION"
+  for record in "$@"; do
+    IFS=$'\t' read -r path line name shape <<< "$record"
+    printf '%s{"path":"%s","line":%s,"name":"%s","shape":"%s"}' \
+      "$sep" "$path" "$line" "$name" "$shape"
+    sep=","
+  done
+  printf '],"count":%d}\n' "$#"
+}
+
+main() {
+  local json=0
+  local -a explicit=()
+  while (($#)); do
+    case "$1" in
+      --json) json=1 ;;
+      --strict) KA_STRICT=1 ;;
+      --config)
+        shift
+        KA_CONFIG="${1:-}"
+        if [[ -z $KA_CONFIG ]]; then
+          printf 'missing value for --config\n' >&2
+          return 2
+        fi
+        ;;
+      --path)
+        shift
+        explicit+=("$(ka_expand "${1:-}")")
+        ;;
+      --version)
+        printf 'keyaudit %s\n' "$KA_VERSION"
+        return 0
+        ;;
+      -h | --help)
+        usage
+        return 0
+        ;;
+      *)
+        printf 'unknown option: %s\n' "$1" >&2
+        return 2
+        ;;
+    esac
+    shift
+  done
+
+  ka_load_config "$KA_CONFIG"
+
+  local -a targets=()
+  if ((${#explicit[@]})); then
+    targets=("${explicit[@]}")
+  elif ((${#KA_PATHS[@]})); then
+    targets=("${KA_PATHS[@]}")
+  fi
+
+  local -a records=()
+  local file record
+  for file in "${targets[@]}"; do
+    if [[ -z $file ]]; then
+      continue
+    fi
+    if [[ ! -r $file ]]; then
+      printf 'skip (unreadable): %s\n' "$file" >&2
+      continue
+    fi
+    while IFS= read -r record; do
+      records+=("$record")
+    done < <(ka_scan_file "$file")
+  done
+
+  local total=${#records[@]}
+  if ((json)); then
+    if ((total > 0)); then
+      ka_emit_json "${records[@]}"
+    else
+      ka_emit_json
+    fi
+  else
+    if ((total > 0)); then
+      local path line name shape
+      for record in "${records[@]}"; do
+        IFS=$'\t' read -r path line name shape <<< "$record"
+        printf '%s:%s: %s (%s)\n' "$path" "$line" "$name" "$shape"
+      done
+    fi
+    printf '%d finding(s)\n' "$total"
+  fi
+
+  if ((total == 0)); then
+    return 0
+  fi
+  if ((KA_STRICT)); then
+    return 1
+  fi
+  return 3
+}
+
+main "$@"
